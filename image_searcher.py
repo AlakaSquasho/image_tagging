@@ -9,6 +9,7 @@ import gc
 import threading
 import subprocess
 import platform
+import importlib.util
 
 from PIL import Image
 import imagehash
@@ -20,15 +21,34 @@ import opencc
 try:
     import config
     MAC_SHORTCUTS = getattr(config, 'MAC_SHORTCUTS', None)
+    OCR_MODE = getattr(config, 'OCR_MODE', 'auto')
     OCR_POST_FILTER_PATTERNS = getattr(config, 'OCR_POST_FILTER_PATTERNS', [])
 except ImportError:
     MAC_SHORTCUTS = None
+    OCR_MODE = 'auto'
     OCR_POST_FILTER_PATTERNS = []
 
-if not MAC_SHORTCUTS or platform.system() != 'Darwin':
-    from paddleocr import PaddleOCR
-else:
-    PaddleOCR = None
+
+_OCR_MODE_ALIASES = {
+    'auto': 'auto',
+    'paddle': 'paddle',
+    'paddleocr': 'paddle',
+    'mac': 'mac_shortcuts',
+    'shortcuts': 'mac_shortcuts',
+    'mac_shortcuts': 'mac_shortcuts',
+    'none': 'none',
+    'disabled': 'none',
+    'off': 'none',
+    'false': 'none',
+    '0': 'none',
+}
+
+
+def _normalize_ocr_mode(value) -> str:
+    if not isinstance(value, str):
+        return 'auto'
+    normalized = value.strip().lower().replace('-', '_')
+    return _OCR_MODE_ALIASES.get(normalized, 'auto')
 
 
 class ImageSimilaritySearcher:
@@ -42,8 +62,16 @@ class ImageSimilaritySearcher:
         self._init_database()
 
         # OCR 引擎采用懒加载，只有真正执行 OCR 时才初始化。
+        self._configured_ocr_mode = (OCR_MODE or 'auto').strip().lower().replace('-', '_')
+        if self._configured_ocr_mode not in _OCR_MODE_ALIASES:
+            self.logger.warning(f"Unknown OCR_MODE '{OCR_MODE}', falling back to auto.")
+        self._configured_ocr_mode = _normalize_ocr_mode(OCR_MODE)
+        self._ocr_mode = self._resolve_ocr_mode()
         self.ocr_engine = None
-        self.logger.info("ImageSimilaritySearcher initialized with lazy-loading OCR engine.")
+        self.logger.info(
+            f"OCR mode: configured={self._configured_ocr_mode} resolved={self._ocr_mode}. "
+            "ImageSimilaritySearcher initialized with lazy-loading OCR engine."
+        )
 
         # 初始化中文分词能力，供综合文本搜索使用。
         try:
@@ -66,16 +94,57 @@ class ImageSimilaritySearcher:
         self._load_ocr_cache()
         self.logger.info(f"OCR text cache initialized with {len(self._ocr_cache)} entries.")
 
+    @property
+    def ocr_mode(self) -> str:
+        return self._ocr_mode
+
+    @property
+    def ocr_enabled(self) -> bool:
+        return self._ocr_mode != 'none'
+
+    @staticmethod
+    def _paddle_available() -> bool:
+        try:
+            return (
+                importlib.util.find_spec('paddleocr') is not None
+                and importlib.util.find_spec('paddle') is not None
+            )
+        except (ImportError, ValueError):
+            return False
+
+    def _resolve_ocr_mode(self) -> str:
+        mac_available = bool(MAC_SHORTCUTS) and platform.system() == 'Darwin'
+
+        if self._configured_ocr_mode == 'none':
+            return 'none'
+        if self._configured_ocr_mode == 'mac_shortcuts':
+            if mac_available:
+                return 'mac_shortcuts'
+            self.logger.warning("OCR mode 'mac_shortcuts' requested but shortcuts are unavailable; OCR disabled.")
+            return 'none'
+        if self._configured_ocr_mode == 'paddle':
+            if self._paddle_available():
+                return 'paddle'
+            self.logger.error("OCR mode 'paddle' requested but paddleocr/paddle are not installed; OCR disabled.")
+            return 'none'
+
+        if mac_available:
+            return 'mac_shortcuts'
+        if self._paddle_available():
+            return 'paddle'
+        return 'none'
+
     def _ensure_ocr_engine(self):
         """确保 OCR 引擎已加载（懒加载模式）"""
-        if self._use_mac_shortcuts():
+        if self._ocr_mode == 'mac_shortcuts':
             return
+        if self._ocr_mode == 'none':
+            raise RuntimeError("OCR is disabled")
 
         if self.ocr_engine is None:
             try:
                 self.logger.info("Loading OCR engine on demand...")
-                if PaddleOCR is None:
-                    raise RuntimeError("PaddleOCR is not available")
+                from paddleocr import PaddleOCR
                 self.ocr_engine = PaddleOCR()
                 self.logger.info("OCR engine loaded successfully")
             except Exception as e:
@@ -84,7 +153,7 @@ class ImageSimilaritySearcher:
 
     def _use_mac_shortcuts(self) -> bool:
         """判断是否使用 Mac 快捷指令进行 OCR"""
-        return bool(MAC_SHORTCUTS) and platform.system() == 'Darwin'
+        return self._ocr_mode == 'mac_shortcuts'
     
     def _load_ocr_cache(self):
         """从数据库加载所有已完成 OCR 文本到内存缓存。"""
@@ -340,6 +409,10 @@ class ImageSimilaritySearcher:
 
     def _extract_text_from_image(self, image_path: str) -> str:
         """从图片中提取文本，并按配置选择 OCR 后端。"""
+        if not self.ocr_enabled:
+            self.logger.warning("OCR is disabled; skipping text extraction.")
+            return ""
+
         if self._use_mac_shortcuts():
             return self._extract_text_mac_shortcuts(image_path)
 
@@ -507,6 +580,10 @@ class ImageSimilaritySearcher:
         """
         stats = {'processed': 0, 'succeeded': 0, 'failed': 0, 'skipped': 0}
 
+        if not self.ocr_enabled:
+            self.logger.warning("OCR is disabled; skipping pending OCR batch.")
+            return stats
+
         try:
             with self._db_lock:
                 cursor = self.conn.cursor()
@@ -549,6 +626,10 @@ class ImageSimilaritySearcher:
         stats = {'processed': 0, 'succeeded': 0, 'failed': 0, 'skipped': 0, 'not_found': 0, 'already_completed': 0, 'not_retryable': 0}
         if not file_hash:
             stats['not_found'] = 1
+            return stats
+
+        if not self.ocr_enabled:
+            self.logger.warning("OCR is disabled; skipping single-image OCR.")
             return stats
 
         try:
@@ -1442,7 +1523,7 @@ class ImageSimilaritySearcher:
 
     def cleanup_ocr_resources(self):
         """清理OCR引擎占用的内存资源"""
-        if self._use_mac_shortcuts():
+        if self._ocr_mode != 'paddle':
             return
 
         try:

@@ -18,18 +18,22 @@ A Telegram bot for indexing, searching, and OCR-tagging images.
 ### 1. Install dependencies
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt       # core: indexing/search, no OCR
+pip install -r requirements-ocr.txt   # optional: add PaddleOCR
 ```
 
 ### 2. Configure
 
-Edit `config.py` and set at least these values:
+Set at least these values, either in `.env` (loaded automatically) or in `config.py`:
 
-```python
-BOT_TOKEN = "your_bot_token"
-ALLOWED_USER_ID = 123456789
-OCR_SCHEDULED_TIME = "04:00"
+```bash
+BOT_TOKEN=your_bot_token
+ALLOWED_USER_ID=123456789
+OCR_SCHEDULED_TIME=04:00
+OCR_MODE=auto   # auto | paddle | mac_shortcuts | none
 ```
+
+`OCR_MODE=auto` uses Mac shortcuts on macOS when configured, otherwise PaddleOCR if installed, otherwise disables OCR. With OCR disabled the bot still indexes, searches by image, sends random images, archives, and searches manually tagged text.
 
 ### 3. Run
 
@@ -39,29 +43,37 @@ python telegram_bot.py
 
 ## Docker
 
-Make sure `config.py` is configured first, then build and run:
+Make sure `.env` is configured first, then build and run:
 
 ```bash
+# default image with OCR support
 docker build -t image_tagging:latest .
 docker run -d --name image_tagging_bot \
   -v $(pwd)/downloads:/app/downloads \
+  -v $(pwd)/data:/app/data \
+  -v $(pwd)/logs:/app/logs \
   image_tagging:latest
+
+# lightweight image without OCR dependencies
+docker build --build-arg WITH_OCR=false -t image_tagging:no-ocr .
 ```
 
-Or use Docker Compose:
+Or use Docker Compose (`.env` is read automatically):
 
 ```bash
-docker-compose up -d
-docker-compose logs -f
-docker-compose down
+docker compose up -d
+docker compose logs -f
+docker compose down
 ```
+
+Set `WITH_OCR=false` in `.env` to build the lightweight image through Compose.
 
 ## Common Commands
 
 - `/find <keyword>`: search by OCR text
 - `reply to an image with /find`: search by image
 - `/r`: send random images
-- `/ocr`: process pending OCR images
+- `/ocr`: process pending OCR images (replies with a disabled notice when `OCR_MODE=none`)
 - `reply to an image with /tag <text>`: set OCR text manually
 - `reply to an image with /untag`: clear OCR text and reset it to pending
 - `reply to an image with /link <message id or link>`: attach a message ID
@@ -77,7 +89,7 @@ See `COMMANDS.md` for detailed command usage.
 
 ```bash
 python -m py_compile telegram_bot.py image_searcher.py config.py i18n.py
-docker-compose logs -f
+docker compose logs -f
 ```
 
 ## Main Files

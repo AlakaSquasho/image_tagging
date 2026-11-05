@@ -93,11 +93,26 @@ async def tag_command(deps: BotDeps, update: Update, context: ContextTypes.DEFAU
             telegram_message_id_in_db = image_record.get('telegram_message_id')
             success = deps.searcher.set_manual_ocr_result_by_hash(file_hash, ocr_text)
             if success:
-                pending_count = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
                 msg_info = t(language, "tag.msg_info_with_id", message_id=telegram_message_id_in_db) if telegram_message_id_in_db else t(language, "tag.msg_info_without_id")
                 escaped_ocr_text = html.escape(ocr_text)
+                if deps.searcher.ocr_enabled:
+                    pending_count = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
+                    reply_text = t(
+                        language,
+                        "tag.success",
+                        ocr_text=escaped_ocr_text,
+                        msg_info=msg_info,
+                        pending_count=pending_count,
+                    )
+                else:
+                    reply_text = t(
+                        language,
+                        "tag.success_disabled",
+                        ocr_text=escaped_ocr_text,
+                        msg_info=msg_info,
+                    )
                 await update.message.reply_text(
-                    t(language, "tag.success", ocr_text=escaped_ocr_text, msg_info=msg_info, pending_count=pending_count),
+                    reply_text,
                     parse_mode='HTML',
                     reply_to_message_id=update.message.message_id,
                 )
@@ -231,9 +246,13 @@ async def untag_command(deps: BotDeps, update: Update, context: ContextTypes.DEF
 
             success = deps.searcher.clear_ocr_result(telegram_message_id_in_db)
             if success:
-                pending_count = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
+                if deps.searcher.ocr_enabled:
+                    pending_count = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
+                    reply_text = t(language, "untag.success", pending_count=pending_count)
+                else:
+                    reply_text = t(language, "untag.success_disabled")
                 await update.message.reply_text(
-                    t(language, "untag.success", pending_count=pending_count),
+                    reply_text,
                     reply_to_message_id=update.message.message_id,
                 )
                 deps.logger.info(f"User manually cleared OCR result for message_id {telegram_message_id_in_db}")
@@ -418,26 +437,39 @@ async def status_command(deps: BotDeps, update: Update, context: ContextTypes.DE
     language = get_effective_language(deps, update, context)
     try:
         stats = deps.searcher.get_statistics(OCR_MAX_RETRIES)
-        text = t(
-            language,
-            "status.panel",
-            total=stats['total'],
-            completed=stats['completed'],
-            queue=stats['queue'],
-            pending=stats['pending'],
-            retryable_failed=stats['retryable_failed'],
-            failed=stats['failed'],
-            exhausted_failed=stats['exhausted_failed'],
-            skipped=stats['skipped'],
-            missing_link=stats['missing_link'],
-            searchable=stats['searchable'],
-            download_count=len(get_image_files_in_folder(deps, IMAGE_DOWNLOAD_PATH)),
-            max_download=MAX_IMAGES_IN_DOWNLOAD_FOLDER,
-            archive_count=count_archive_folders(IMAGE_DOWNLOAD_PATH),
-            scheduled_time=OCR_SCHEDULED_TIME,
-            batch_size=OCR_BATCH_SIZE,
-            max_retries=OCR_MAX_RETRIES,
-        )
+        if deps.searcher.ocr_enabled:
+            text = t(
+                language,
+                "status.panel",
+                total=stats['total'],
+                completed=stats['completed'],
+                queue=stats['queue'],
+                pending=stats['pending'],
+                retryable_failed=stats['retryable_failed'],
+                failed=stats['failed'],
+                exhausted_failed=stats['exhausted_failed'],
+                skipped=stats['skipped'],
+                missing_link=stats['missing_link'],
+                searchable=stats['searchable'],
+                download_count=len(get_image_files_in_folder(deps, IMAGE_DOWNLOAD_PATH)),
+                max_download=MAX_IMAGES_IN_DOWNLOAD_FOLDER,
+                archive_count=count_archive_folders(IMAGE_DOWNLOAD_PATH),
+                scheduled_time=OCR_SCHEDULED_TIME,
+                batch_size=OCR_BATCH_SIZE,
+                max_retries=OCR_MAX_RETRIES,
+            )
+        else:
+            text = t(
+                language,
+                "status.panel_disabled",
+                total=stats['total'],
+                completed=stats['completed'],
+                searchable=stats['searchable'],
+                missing_link=stats['missing_link'],
+                download_count=len(get_image_files_in_folder(deps, IMAGE_DOWNLOAD_PATH)),
+                max_download=MAX_IMAGES_IN_DOWNLOAD_FOLDER,
+                archive_count=count_archive_folders(IMAGE_DOWNLOAD_PATH),
+            )
         await update.message.reply_text(text, reply_to_message_id=update.message.message_id)
     except Exception as e:
         deps.logger.error(f"Error in status_command: {e}", exc_info=True)

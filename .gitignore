@@ -3,3 +3,11 @@
 /.claude
 __pycache__
 CLAUDE.md
+
+# 本地配置与运行时数据
+.env
+*.db
+*.log
+/downloads
+/data
+/logs

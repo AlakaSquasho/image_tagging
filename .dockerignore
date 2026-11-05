@@ -35,10 +35,19 @@ build/
 # 日志和数据
 *.log
 bot.log
+*.db
+data/
+logs/
+downloads/
 
-# 文档（仅保留 README.md）
+# 文档（保留 README 和 /help 使用的命令说明）
 *.md
 !README.md
+!COMMANDS.md
+!COMMANDS_zh.md
+
+# 测试
+tests/
 
 # 其他
 .github

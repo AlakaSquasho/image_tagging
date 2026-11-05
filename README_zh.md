@@ -16,18 +16,22 @@
 ### 1. 安装依赖
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt       # 核心依赖：索引/搜索，不含 OCR
+pip install -r requirements-ocr.txt   # 可选：安装 PaddleOCR
 ```
 
 ### 2. 配置
 
-编辑 `config.py`，至少设置以下字段：
+在 `.env`（会自动加载）或 `config.py` 中至少设置以下字段：
 
-```python
-BOT_TOKEN = "your_bot_token"
-ALLOWED_USER_ID = 123456789
-OCR_SCHEDULED_TIME = "04:00"
+```bash
+BOT_TOKEN=your_bot_token
+ALLOWED_USER_ID=123456789
+OCR_SCHEDULED_TIME=04:00
+OCR_MODE=auto   # auto | paddle | mac_shortcuts | none
 ```
+
+`OCR_MODE=auto` 在 macOS 且配置了快捷指令时使用 Mac 快捷指令，否则在已安装 PaddleOCR 时使用 PaddleOCR，都不满足时禁用 OCR。禁用后机器人仍可索引图片、以图搜图、随机发送图片、归档，并搜索手动标记的文本。
 
 ### 3. 启动
 
@@ -37,29 +41,37 @@ python telegram_bot.py
 
 ## Docker
 
-先确认 `config.py` 中的配置已改好，再构建和启动：
+先配置好 `.env`，再构建和启动：
 
 ```bash
+# 默认镜像（包含 OCR 支持）
 docker build -t image_tagging:latest .
 docker run -d --name image_tagging_bot \
   -v $(pwd)/downloads:/app/downloads \
+  -v $(pwd)/data:/app/data \
+  -v $(pwd)/logs:/app/logs \
   image_tagging:latest
+
+# 轻量镜像（不安装 OCR 依赖）
+docker build --build-arg WITH_OCR=false -t image_tagging:no-ocr .
 ```
 
-或使用 Docker Compose：
+或使用 Docker Compose（会自动读取 `.env`）：
 
 ```bash
-docker-compose up -d
-docker-compose logs -f
-docker-compose down
+docker compose up -d
+docker compose logs -f
+docker compose down
 ```
+
+在 `.env` 中设置 `WITH_OCR=false` 即可通过 Compose 构建轻量镜像。
 
 ## 常用命令
 
 - `/find 关键词`：按 OCR 文本搜索图片
 - `回复图片 /find`：以图搜图
 - `/r`：随机发送图片
-- `/ocr`：处理待 OCR 图片
+- `/ocr`：处理待 OCR 图片（`OCR_MODE=none` 时回复禁用提示）
 - `回复图片 /tag 文本`：手动设置 OCR 文本
 - `回复图片 /untag`：清除 OCR 文本并重置为待处理
 - `回复图片 /link 消息ID或链接`：补充消息 ID
@@ -75,7 +87,7 @@ docker-compose down
 
 ```bash
 python -m py_compile telegram_bot.py image_searcher.py config.py i18n.py
-docker-compose logs -f
+docker compose logs -f
 ```
 
 ## 主要文件

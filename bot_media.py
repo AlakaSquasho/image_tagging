@@ -244,13 +244,20 @@ async def handle_photo_with_retry(deps: BotDeps, update: Update, context: Contex
                     raise Exception("图片索引建立失败")
 
                 deps.logger.info(f"Indexed new image at {permanent_path}")
-                pending_count = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
-                await _update_status_message(
-                    deps, status_message, update, language,
-                    "photo.index_success",
-                    parse_mode='Markdown',
-                    pending_count=pending_count,
-                )
+                if deps.searcher.ocr_enabled:
+                    pending_count = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
+                    await _update_status_message(
+                        deps, status_message, update, language,
+                        "photo.index_success",
+                        parse_mode='Markdown',
+                        pending_count=pending_count,
+                    )
+                else:
+                    await _update_status_message(
+                        deps, status_message, update, language,
+                        "photo.index_success_disabled",
+                        parse_mode='Markdown',
+                    )
                 await check_and_archive_images(deps, IMAGE_DOWNLOAD_PATH, MAX_IMAGES_IN_DOWNLOAD_FOLDER, deps.searcher, context)
 
             return True

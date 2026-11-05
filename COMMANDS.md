@@ -66,6 +66,7 @@ Image search:
 
 - Without a reply: processes all pending OCR images and retryable failed images
 - With an image reply: runs OCR once only for that image when its status is pending or failed; completed images are skipped
+- When OCR is disabled (`OCR_MODE=none`), replies with a disabled notice and does not process the queue
 
 ## `/tag`
 
@@ -74,6 +75,7 @@ Image search:
 ```
 
 - Manually sets the OCR text for an image
+- Still available when OCR is disabled; manually set text is searchable with `/find`
 
 ## `/untag`
 
@@ -83,6 +85,7 @@ Image search:
 
 - Clears OCR text
 - Resets the image status to pending
+- When OCR is disabled the status is still reset to pending, but it will not be processed automatically
 
 ## `/link`
 
@@ -125,6 +128,7 @@ Image search:
 - Missing links = indexed images without a `telegram_message_id`, which cannot be replied to by `/failed`
 - Searchable text = indexed images with non-empty OCR text, i.e. the images text search can actually match
 - Also reports the download folder image count against `MAX_IMAGES_IN_DOWNLOAD_FOLDER`, the archive folder count, and the scheduled task settings
+- When OCR is disabled, only shows total images, OCR completed, searchable text, missing links, and storage statistics, with an OCR disabled marker
 - `/s` is a short alias for `/status`
 
 ## `/help`

@@ -1,22 +1,47 @@
 # config.py
 
+import os
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+
+def _env_str(name: str, default: str) -> str:
+    value = os.getenv(name)
+    return value.strip() if value and value.strip() else default
+
+
+def _env_int(name: str, default: int) -> int:
+    value = os.getenv(name)
+    if not value or not value.strip():
+        return default
+    try:
+        return int(value.strip())
+    except ValueError:
+        raise ValueError(f"Environment variable {name} must be an integer, got: {value!r}")
+
+
 # Telegram Bot 配置
-BOT_TOKEN = "123:abc"  # 替换为你的 Bot Token
-ALLOWED_USER_ID = 123456  # 替换为你的 Telegram User ID，只有此用户可以与Bot交互
+BOT_TOKEN = _env_str("BOT_TOKEN", "123:abc")  # 替换为你的 Bot Token
+ALLOWED_USER_ID = _env_int("ALLOWED_USER_ID", 123456)  # 替换为你的 Telegram User ID，只有此用户可以与Bot交互
 
 # 文件路径配置
-IMAGE_DOWNLOAD_PATH = "./downloads"  # Bot 下载和索引图片的文件夹
-DB_PATH = "image_index.db"
-LOG_FILE_PATH = "bot.log"
-MAX_IMAGES_IN_DOWNLOAD_FOLDER = 300
+IMAGE_DOWNLOAD_PATH = _env_str("IMAGE_DOWNLOAD_PATH", "./downloads")  # Bot 下载和索引图片的文件夹
+DB_PATH = _env_str("DB_PATH", "image_index.db")
+LOG_FILE_PATH = _env_str("LOG_FILE_PATH", "bot.log")
+MAX_IMAGES_IN_DOWNLOAD_FOLDER = _env_int("MAX_IMAGES_IN_DOWNLOAD_FOLDER", 300)
 
 # OCR 配置
-OCR_SCHEDULED_TIME = "04:00"  # 北京时间，运行时会转换为 UTC 调度
-OCR_MAX_RETRIES = 3  # 同时用于 OCR 重试和图片处理失败重试
-OCR_BATCH_SIZE = 5  # 单批上限，不影响定时任务持续处理直到队列清空
+OCR_MODE = _env_str("OCR_MODE", "auto")  # auto | paddle | mac_shortcuts | none
+OCR_SCHEDULED_TIME = _env_str("OCR_SCHEDULED_TIME", "04:00")  # 北京时间，运行时会转换为 UTC 调度
+OCR_MAX_RETRIES = _env_int("OCR_MAX_RETRIES", 3)  # 同时用于 OCR 重试和图片处理失败重试
+OCR_BATCH_SIZE = _env_int("OCR_BATCH_SIZE", 5)  # 单批上限，不影响定时任务持续处理直到队列清空
 
 # Mac 快捷指令 OCR 配置
-MAC_SHORTCUTS = "ocr-file"  # 非空时走 shortcuts OCR；为空时回退到 PaddleOCR
+MAC_SHORTCUTS = _env_str("MAC_SHORTCUTS", "ocr-file")  # 非空且 OCR_MODE 为 auto/mac_shortcuts 时走 shortcuts OCR
 
 # OCR 后处理配置
 OCR_POST_FILTER_PATTERNS = [

@@ -1,0 +1,6 @@
+-r requirements.txt
+
+# OCR 依赖（构建镜像时通过 WITH_OCR 控制是否安装）
+paddleocr>=3.0.0                      # PaddleOCR 文本识别引擎
+paddlepaddle>=3.0.0                   # PaddlePaddle 深度学习框架
+opencv-python-headless>=4.8.0         # 计算机视觉库（无 GUI 版本）

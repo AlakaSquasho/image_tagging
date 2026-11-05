@@ -30,6 +30,13 @@ async def ocr_command(deps: BotDeps, update: Update, context: ContextTypes.DEFAU
 
     language = get_effective_language(deps, update, context)
 
+    if not deps.searcher.ocr_enabled:
+        await update.message.reply_text(
+            t(language, "ocr.disabled"),
+            reply_to_message_id=update.message.message_id,
+        )
+        return
+
     if update.message.reply_to_message:
         await ocr_replied_image(deps, update, context, language)
         return
@@ -232,11 +239,22 @@ async def scheduled_ocr_task(deps: BotDeps, context: ContextTypes.DEFAULT_TYPE):
     import gc
     from concurrent.futures import ThreadPoolExecutor
 
+    language = get_user_language(deps, context, ALLOWED_USER_ID)
+    if not deps.searcher.ocr_enabled:
+        deps.logger.info("Scheduled OCR task skipped: OCR is disabled.")
+        try:
+            await context.bot.send_message(
+                chat_id=ALLOWED_USER_ID,
+                text=t(language, "scheduled.disabled"),
+            )
+        except Exception as e:
+            deps.logger.error(f"Failed to send OCR-disabled notification: {e}")
+        return
+
     task_start_time = datetime.now()
     deps.logger.info(f"Scheduled OCR task started at: {task_start_time.strftime('%Y-%m-%d %H:%M:%S')}")
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr_scheduled")
     network_timeout = 30.0
-    language = get_user_language(deps, context, ALLOWED_USER_ID)
 
     async def safe_send_message(text: str) -> bool:
         try:

@@ -19,6 +19,12 @@ from config import BOT_TOKEN, DB_PATH, IMAGE_DOWNLOAD_PATH, LOG_FILE_PATH, OCR_S
 from image_searcher import ImageSimilaritySearcher
 
 
+for _path in (DB_PATH, LOG_FILE_PATH):
+    _parent = os.path.dirname(os.path.abspath(_path))
+    if _parent:
+        os.makedirs(_parent, exist_ok=True)
+
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -36,6 +42,7 @@ logging.getLogger('httpcore').setLevel(logging.WARNING)
 searcher = ImageSimilaritySearcher(db_path=DB_PATH)
 os.makedirs(IMAGE_DOWNLOAD_PATH, exist_ok=True)
 logger.info(f"Image download path: {IMAGE_DOWNLOAD_PATH}")
+logger.info(f"OCR mode: {searcher.ocr_mode} (enabled={searcher.ocr_enabled})")
 deps = BotDeps(searcher=searcher, logger=logger)
 
 
@@ -116,17 +123,20 @@ def create_application():
     app.add_handler(CommandHandler('lang', bind_handler(language_command, deps)))
     app.add_handler(MessageHandler(filters.PHOTO, bind_handler(handle_photo, deps)))
 
-    scheduled_ocr_time = parse_scheduled_time(OCR_SCHEDULED_TIME)
-    if scheduled_ocr_time:
-        job_queue = app.job_queue
-        job_queue.run_daily(
-            lambda context: scheduled_ocr_task(deps, context),
-            time=scheduled_ocr_time,
-            name="daily_ocr_task"
-        )
-        logger.info(f"✅ Scheduled daily OCR task at Beijing time {OCR_SCHEDULED_TIME} (UTC {scheduled_ocr_time.strftime('%H:%M')})")
+    if searcher.ocr_enabled:
+        scheduled_ocr_time = parse_scheduled_time(OCR_SCHEDULED_TIME)
+        if scheduled_ocr_time:
+            job_queue = app.job_queue
+            job_queue.run_daily(
+                lambda context: scheduled_ocr_task(deps, context),
+                time=scheduled_ocr_time,
+                name="daily_ocr_task"
+            )
+            logger.info(f"✅ Scheduled daily OCR task at Beijing time {OCR_SCHEDULED_TIME} (UTC {scheduled_ocr_time.strftime('%H:%M')})")
+        else:
+            logger.warning(f"Failed to parse OCR scheduled time: {OCR_SCHEDULED_TIME}")
     else:
-        logger.warning(f"Failed to parse OCR scheduled time: {OCR_SCHEDULED_TIME}")
+        logger.info(f"OCR is disabled (mode={searcher.ocr_mode}); daily OCR task not scheduled.")
 
     return app
 
