@@ -24,6 +24,13 @@ def _env_int(name: str, default: int) -> int:
         raise ValueError(f"Environment variable {name} must be an integer, got: {value!r}")
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if not value or not value.strip():
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
 # Telegram Bot 配置
 BOT_TOKEN = _env_str("BOT_TOKEN", "123:abc")  # 替换为你的 Bot Token
 ALLOWED_USER_ID = _env_int("ALLOWED_USER_ID", 123456)  # 替换为你的 Telegram User ID，只有此用户可以与Bot交互
@@ -42,6 +49,14 @@ OCR_BATCH_SIZE = _env_int("OCR_BATCH_SIZE", 5)  # 单批上限，不影响定时
 
 # Mac 快捷指令 OCR 配置
 MAC_SHORTCUTS = _env_str("MAC_SHORTCUTS", "ocr-file")  # 非空且 OCR_MODE 为 auto/mac_shortcuts 时走 shortcuts OCR
+# 开启后使用 `shortcuts run -o <file>` 读取结果，要求快捷指令以 Stop and Output 结束；
+# 关闭时兼容旧的剪贴板轮询模式。
+MAC_SHORTCUTS_OUTPUT_FILE = _env_bool("MAC_SHORTCUTS_OUTPUT_FILE", False)
+MAC_SHORTCUTS_PARALLEL = _env_int("MAC_SHORTCUTS_PARALLEL", 2)  # 仅输出文件模式生效，建议 2-4
+MAC_SHORTCUTS_TIMEOUT = _env_int("MAC_SHORTCUTS_TIMEOUT", 15)  # 输出文件模式的单张超时秒数
+
+# Telegram 代理（留空时沿用 HTTP(S)_PROXY / ALL_PROXY 环境变量）
+TELEGRAM_PROXY_URL = _env_str("TELEGRAM_PROXY_URL", "")
 
 # OCR 后处理配置
 OCR_POST_FILTER_PATTERNS = [

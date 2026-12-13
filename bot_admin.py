@@ -82,7 +82,12 @@ async def tag_command(deps: BotDeps, update: Update, context: ContextTypes.DEFAU
                 await update.message.reply_text(t(language, "tag.download_failed"), reply_to_message_id=update.message.message_id)
                 return
 
-            similar_results = deps.searcher.search_similar_images(temp_file_path, threshold=0, max_results=1)
+            similar_results = await asyncio.to_thread(
+                deps.searcher.search_similar_images,
+                temp_file_path,
+                threshold=0,
+                max_results=1,
+            )
             # /tag 需要命中数据库中的同一张已索引图片，因此这里只接受 exact match。
             if not similar_results or similar_results[0].get('similarity') != 1.0:
                 await update.message.reply_text(t(language, "tag.record_not_found"), reply_to_message_id=update.message.message_id)
@@ -91,12 +96,19 @@ async def tag_command(deps: BotDeps, update: Update, context: ContextTypes.DEFAU
             image_record = similar_results[0]
             file_hash = image_record.get('file_hash')
             telegram_message_id_in_db = image_record.get('telegram_message_id')
-            success = deps.searcher.set_manual_ocr_result_by_hash(file_hash, ocr_text)
+            success = await asyncio.to_thread(
+                deps.searcher.set_manual_ocr_result_by_hash,
+                file_hash,
+                ocr_text,
+            )
             if success:
                 msg_info = t(language, "tag.msg_info_with_id", message_id=telegram_message_id_in_db) if telegram_message_id_in_db else t(language, "tag.msg_info_without_id")
                 escaped_ocr_text = html.escape(ocr_text)
                 if deps.searcher.ocr_enabled:
-                    pending_count = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
+                    pending_count = await asyncio.to_thread(
+                        deps.searcher.get_pending_ocr_count,
+                        OCR_MAX_RETRIES,
+                    )
                     reply_text = t(
                         language,
                         "tag.success",
@@ -166,7 +178,12 @@ async def setmessageid_command(deps: BotDeps, update: Update, context: ContextTy
                 await update.message.reply_text(t(language, "link.download_failed"), reply_to_message_id=update.message.message_id)
                 return
 
-            similar_results = deps.searcher.search_similar_images(temp_file_path, threshold=0, max_results=1)
+            similar_results = await asyncio.to_thread(
+                deps.searcher.search_similar_images,
+                temp_file_path,
+                threshold=0,
+                max_results=1,
+            )
             if not similar_results or similar_results[0].get('similarity') != 1.0:
                 await update.message.reply_text(t(language, "link.record_not_found"), reply_to_message_id=update.message.message_id)
                 return
@@ -181,7 +198,11 @@ async def setmessageid_command(deps: BotDeps, update: Update, context: ContextTy
                 )
                 return
 
-            success = deps.searcher.set_message_id_by_hash(file_hash, message_id)
+            success = await asyncio.to_thread(
+                deps.searcher.set_message_id_by_hash,
+                file_hash,
+                message_id,
+            )
             if success:
                 await update.message.reply_text(
                     t(language, "link.success", message_id=message_id),
@@ -233,7 +254,12 @@ async def untag_command(deps: BotDeps, update: Update, context: ContextTypes.DEF
                 await update.message.reply_text(t(language, "untag.download_failed"), reply_to_message_id=update.message.message_id)
                 return
 
-            similar_results = deps.searcher.search_similar_images(temp_file_path, threshold=0, max_results=1)
+            similar_results = await asyncio.to_thread(
+                deps.searcher.search_similar_images,
+                temp_file_path,
+                threshold=0,
+                max_results=1,
+            )
             if not similar_results or similar_results[0].get('similarity') != 1.0:
                 await update.message.reply_text(t(language, "untag.record_not_found"), reply_to_message_id=update.message.message_id)
                 return
@@ -244,10 +270,16 @@ async def untag_command(deps: BotDeps, update: Update, context: ContextTypes.DEF
                 await update.message.reply_text(t(language, "untag.no_message_id"), reply_to_message_id=update.message.message_id)
                 return
 
-            success = deps.searcher.clear_ocr_result(telegram_message_id_in_db)
+            success = await asyncio.to_thread(
+                deps.searcher.clear_ocr_result,
+                telegram_message_id_in_db,
+            )
             if success:
                 if deps.searcher.ocr_enabled:
-                    pending_count = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
+                    pending_count = await asyncio.to_thread(
+                        deps.searcher.get_pending_ocr_count,
+                        OCR_MAX_RETRIES,
+                    )
                     reply_text = t(language, "untag.success", pending_count=pending_count)
                 else:
                     reply_text = t(language, "untag.success_disabled")
@@ -289,7 +321,7 @@ async def getocr_command(deps: BotDeps, update: Update, context: ContextTypes.DE
 
     if message_id_from_arg:
         try:
-            ocr_text = deps.searcher.get_ocr_by_message_id(message_id_from_arg)
+            ocr_text = await asyncio.to_thread(deps.searcher.get_ocr_by_message_id, message_id_from_arg)
             if ocr_text is None:
                 await update.message.reply_text(t(language, "getocr.not_found_by_id", message_id=message_id_from_arg), parse_mode='Markdown', reply_to_message_id=update.message.message_id)
             elif not ocr_text or ocr_text.strip() == '':
@@ -325,7 +357,13 @@ async def getocr_command(deps: BotDeps, update: Update, context: ContextTypes.DE
                 await update.message.reply_text(t(language, "getocr.download_failed"), reply_to_message_id=update.message.message_id)
                 return
 
-            similar_results = deps.searcher.search_similar_images(temp_file_path, threshold=0, max_results=1)
+            similar_results = await asyncio.to_thread(
+                deps.searcher.search_similar_images,
+                temp_file_path,
+                threshold=0,
+                max_results=1,
+                include_ocr_text=True,
+            )
             if not similar_results or similar_results[0].get('similarity') != 1.0:
                 await update.message.reply_text(t(language, "getocr.record_not_found"), reply_to_message_id=update.message.message_id)
                 return
@@ -369,12 +407,15 @@ async def failed_command(deps: BotDeps, update: Update, context: ContextTypes.DE
         elif arg.isdigit():
             limit = int(arg)
 
-    failed_count = deps.searcher.get_failed_ocr_count()
+    failed_count = await asyncio.to_thread(deps.searcher.get_failed_ocr_count)
     if failed_count == 0:
         await update.message.reply_text(t(language, "failed.none"), reply_to_message_id=update.message.message_id)
         return
 
-    records = deps.searcher.get_failed_ocr_records(limit=limit if not show_all else None)
+    records = await asyncio.to_thread(
+        deps.searcher.get_failed_ocr_records,
+        limit if not show_all else None,
+    )
     if not records:
         await update.message.reply_text(t(language, "failed.none"), reply_to_message_id=update.message.message_id)
         return
@@ -436,7 +477,13 @@ async def status_command(deps: BotDeps, update: Update, context: ContextTypes.DE
 
     language = get_effective_language(deps, update, context)
     try:
-        stats = deps.searcher.get_statistics(OCR_MAX_RETRIES)
+        stats = await asyncio.to_thread(deps.searcher.get_statistics, OCR_MAX_RETRIES)
+        download_count, archive_count = await asyncio.to_thread(
+            lambda: (
+                len(get_image_files_in_folder(deps, IMAGE_DOWNLOAD_PATH)),
+                count_archive_folders(IMAGE_DOWNLOAD_PATH),
+            )
+        )
         if deps.searcher.ocr_enabled:
             text = t(
                 language,
@@ -451,9 +498,9 @@ async def status_command(deps: BotDeps, update: Update, context: ContextTypes.DE
                 skipped=stats['skipped'],
                 missing_link=stats['missing_link'],
                 searchable=stats['searchable'],
-                download_count=len(get_image_files_in_folder(deps, IMAGE_DOWNLOAD_PATH)),
+                download_count=download_count,
                 max_download=MAX_IMAGES_IN_DOWNLOAD_FOLDER,
-                archive_count=count_archive_folders(IMAGE_DOWNLOAD_PATH),
+                archive_count=archive_count,
                 scheduled_time=OCR_SCHEDULED_TIME,
                 batch_size=OCR_BATCH_SIZE,
                 max_retries=OCR_MAX_RETRIES,
@@ -466,9 +513,9 @@ async def status_command(deps: BotDeps, update: Update, context: ContextTypes.DE
                 completed=stats['completed'],
                 searchable=stats['searchable'],
                 missing_link=stats['missing_link'],
-                download_count=len(get_image_files_in_folder(deps, IMAGE_DOWNLOAD_PATH)),
+                download_count=download_count,
                 max_download=MAX_IMAGES_IN_DOWNLOAD_FOLDER,
-                archive_count=count_archive_folders(IMAGE_DOWNLOAD_PATH),
+                archive_count=archive_count,
             )
         await update.message.reply_text(text, reply_to_message_id=update.message.message_id)
     except Exception as e:
@@ -506,7 +553,11 @@ async def language_command(deps: BotDeps, update: Update, context: ContextTypes.
         )
         return
 
-    deps.searcher.set_user_language(update.message.from_user.id, new_language)
+    await asyncio.to_thread(
+        deps.searcher.set_user_language,
+        update.message.from_user.id,
+        new_language,
+    )
     context.user_data["language"] = new_language
     await update.message.reply_text(
         t(new_language, "language.switched", language_name=get_language_name(new_language)),
@@ -521,7 +572,7 @@ async def help_command(deps: BotDeps, update: Update, context: ContextTypes.DEFA
 
     language = get_effective_language(deps, update, context)
     try:
-        help_text = load_help_document(language)
+        help_text = await asyncio.to_thread(load_help_document, language)
     except OSError as e:
         deps.logger.error(f"Failed to load help document: {e}")
         await update.message.reply_text(

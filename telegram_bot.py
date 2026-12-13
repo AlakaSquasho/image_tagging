@@ -2,6 +2,7 @@ import logging
 import os
 import signal
 import sys
+import time as _time
 from datetime import time
 from typing import Optional
 
@@ -15,7 +16,7 @@ from bot_media import handle_photo
 from bot_ocr import ocr_command, scheduled_ocr_task
 from bot_search import find_command, random_command
 from bot_ui import create_handle_find_page_callback
-from config import BOT_TOKEN, DB_PATH, IMAGE_DOWNLOAD_PATH, LOG_FILE_PATH, OCR_SCHEDULED_TIME
+from config import BOT_TOKEN, DB_PATH, IMAGE_DOWNLOAD_PATH, LOG_FILE_PATH, OCR_SCHEDULED_TIME, TELEGRAM_PROXY_URL
 from image_searcher import ImageSimilaritySearcher
 
 
@@ -38,6 +39,51 @@ logger = logging.getLogger(__name__)
 logging.getLogger('httpx').setLevel(logging.WARNING)
 logging.getLogger('httpcore').setLevel(logging.WARNING)
 
+# 代理断开长轮询连接是已知的瞬时问题（PTB 会自动重试），降级为单行 WARNING。
+_TRANSIENT_NETWORK_MARKERS = (
+    'Server disconnected without sending a response',
+    'RemoteProtocolError',
+    'ReadError',
+    'ConnectError',
+    'PoolTimeout',
+    'Error while getting Updates',
+    'timed out',
+    'timedout',
+)
+
+
+def _is_transient_network_error(error: Exception) -> bool:
+    text = f"{error.__class__.__name__}: {error}".lower()
+    return any(marker.lower() in text for marker in _TRANSIENT_NETWORK_MARKERS)
+
+
+class _TransientNetworkLogFilter(logging.Filter):
+    """把长轮询代理断线的 ERROR + traceback 降级为单行 WARNING。"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno < logging.ERROR:
+            return True
+
+        message = record.getMessage()
+        exc_text = ''
+        if record.exc_info and record.exc_info[1] is not None:
+            exc_text = str(record.exc_info[1])
+        combined = f"{message} {exc_text}".lower()
+
+        if any(marker.lower() in combined for marker in _TRANSIENT_NETWORK_MARKERS):
+            record.levelno = logging.WARNING
+            record.levelname = 'WARNING'
+            record.exc_info = None
+            record.exc_text = None
+        return True
+
+
+_transient_network_filter = _TransientNetworkLogFilter()
+logging.getLogger('telegram.ext._updater').addFilter(_transient_network_filter)
+# Handler-level filter also covers PTB sub-loggers that bypass the updater logger.
+for _log_handler in logging.getLogger().handlers:
+    _log_handler.addFilter(_transient_network_filter)
+
 
 searcher = ImageSimilaritySearcher(db_path=DB_PATH)
 os.makedirs(IMAGE_DOWNLOAD_PATH, exist_ok=True)
@@ -49,7 +95,12 @@ deps = BotDeps(searcher=searcher, logger=logger)
 # 入口文件只保留共享依赖初始化、handler wiring 和 polling 生命周期管理。
 def bind_handler(handler, deps: BotDeps):
     async def wrapped(update, context):
-        return await handler(deps, update, context)
+        started = _time.perf_counter()
+        try:
+            return await handler(deps, update, context)
+        finally:
+            elapsed_ms = (_time.perf_counter() - started) * 1000
+            logger.info(f"Handler timing: {handler.__name__} took {elapsed_ms:.1f} ms")
     return wrapped
 
 
@@ -67,12 +118,15 @@ def parse_scheduled_time(time_str: str) -> Optional[time]:
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    logger.error(f"Update {update} caused error {context.error}", exc_info=context.error)
+    error = context.error
+    if isinstance(error, Exception) and _is_transient_network_error(error):
+        logger.warning(
+            f"Transient Telegram network error: {error.__class__.__name__}: {error}. "
+            "PTB will retry automatically."
+        )
+        return
 
-    if isinstance(context.error, Exception):
-        error_name = context.error.__class__.__name__
-        error_msg = str(context.error)
-        logger.warning(f"Network/Connection error occurred: {error_name}: {error_msg}. Bot will continue polling...")
+    logger.error(f"Update {update} caused error {error}", exc_info=error)
 
 
 def signal_handler(signum, frame):
@@ -81,7 +135,7 @@ def signal_handler(signum, frame):
 
 
 def create_application():
-    request = HTTPXRequest(
+    request_kwargs = dict(
         connection_pool_size=30,
         read_timeout=45.0,
         write_timeout=45.0,
@@ -89,19 +143,25 @@ def create_application():
         pool_timeout=20.0,
         http_version="1.1",
     )
+    get_updates_kwargs = dict(
+        connection_pool_size=20,
+        read_timeout=90.0,
+        write_timeout=45.0,
+        connect_timeout=45.0,
+        pool_timeout=20.0,
+        http_version="1.1",
+    )
+    if TELEGRAM_PROXY_URL:
+        # 显式代理优先；未设置时 httpx 仍会读取 HTTP(S)_PROXY / ALL_PROXY。
+        request_kwargs['proxy'] = TELEGRAM_PROXY_URL
+        get_updates_kwargs['proxy'] = TELEGRAM_PROXY_URL
+        logger.info("Using explicit Telegram proxy from TELEGRAM_PROXY_URL.")
 
     app = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
-        .request(request)
-        .get_updates_request(HTTPXRequest(
-            connection_pool_size=20,
-            read_timeout=90.0,
-            write_timeout=45.0,
-            connect_timeout=45.0,
-            pool_timeout=20.0,
-            http_version="1.1",
-        ))
+        .request(HTTPXRequest(**request_kwargs))
+        .get_updates_request(HTTPXRequest(**get_updates_kwargs))
         .build()
     )
 

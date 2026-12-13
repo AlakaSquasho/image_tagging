@@ -33,6 +33,8 @@ OCR_MODE=auto   # auto | paddle | mac_shortcuts | none
 
 `OCR_MODE=auto` 在 macOS 且配置了快捷指令时使用 Mac 快捷指令，否则在已安装 PaddleOCR 时使用 PaddleOCR，都不满足时禁用 OCR。禁用后机器人仍可索引图片、以图搜图、随机发送图片、归档，并搜索手动标记的文本。
 
+如需加快 Mac 快捷指令 OCR，请让快捷指令以 **Stop and Output** 结束，设置 `MAC_SHORTCUTS_OUTPUT_FILE=true`，并按需调高 `MAC_SHORTCUTS_PARALLEL`（默认 2）。设置 `TELEGRAM_PROXY_URL` 可显式指定 Telegram 代理；未设置时沿用 `HTTP(S)_PROXY` / `ALL_PROXY`。
+
 ### 3. 启动
 
 ```bash

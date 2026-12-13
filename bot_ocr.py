@@ -41,7 +41,7 @@ async def ocr_command(deps: BotDeps, update: Update, context: ContextTypes.DEFAU
         await ocr_replied_image(deps, update, context, language)
         return
 
-    pending_count = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
+    pending_count = await asyncio.to_thread(deps.searcher.get_pending_ocr_count, OCR_MAX_RETRIES)
     if pending_count == 0:
         await update.message.reply_text(t(language, "ocr.none_pending"))
         return
@@ -64,7 +64,7 @@ async def ocr_command(deps: BotDeps, update: Update, context: ContextTypes.DEFAU
 
         while iteration < max_iterations:
             iteration += 1
-            remaining = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
+            remaining = await asyncio.to_thread(deps.searcher.get_pending_ocr_count, OCR_MAX_RETRIES)
             if remaining == 0:
                 deps.logger.info(f"Force OCR: All images processed after {iteration} iterations.")
                 break
@@ -175,7 +175,12 @@ async def ocr_replied_image(deps: BotDeps, update: Update, context: ContextTypes
             await update.message.reply_text(t(language, "ocr.download_failed"), reply_to_message_id=update.message.message_id)
             return
 
-        similar_results = deps.searcher.search_similar_images(temp_file_path, threshold=0, max_results=1)
+        similar_results = await asyncio.to_thread(
+            deps.searcher.search_similar_images,
+            temp_file_path,
+            threshold=0,
+            max_results=1,
+        )
         if not similar_results or similar_results[0].get('similarity') != 1.0:
             await update.message.reply_text(t(language, "ocr.record_not_found"), reply_to_message_id=update.message.message_id)
             return
@@ -271,7 +276,7 @@ async def scheduled_ocr_task(deps: BotDeps, context: ContextTypes.DEFAULT_TYPE):
             return False
 
     try:
-        pending_count = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
+        pending_count = await asyncio.to_thread(deps.searcher.get_pending_ocr_count, OCR_MAX_RETRIES)
         if pending_count == 0:
             deps.logger.info("Scheduled OCR task: No pending images.")
             await safe_send_message(
@@ -286,7 +291,7 @@ async def scheduled_ocr_task(deps: BotDeps, context: ContextTypes.DEFAULT_TYPE):
 
         while iteration < max_iterations:
             iteration += 1
-            remaining = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
+            remaining = await asyncio.to_thread(deps.searcher.get_pending_ocr_count, OCR_MAX_RETRIES)
             if remaining == 0:
                 deps.logger.info(f"All pending images have been processed after {iteration} iterations.")
                 break

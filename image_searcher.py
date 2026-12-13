@@ -10,6 +10,8 @@ import threading
 import subprocess
 import platform
 import importlib.util
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from PIL import Image
 import imagehash
@@ -23,10 +25,16 @@ try:
     MAC_SHORTCUTS = getattr(config, 'MAC_SHORTCUTS', None)
     OCR_MODE = getattr(config, 'OCR_MODE', 'auto')
     OCR_POST_FILTER_PATTERNS = getattr(config, 'OCR_POST_FILTER_PATTERNS', [])
+    MAC_SHORTCUTS_OUTPUT_FILE = bool(getattr(config, 'MAC_SHORTCUTS_OUTPUT_FILE', False))
+    MAC_SHORTCUTS_PARALLEL = int(getattr(config, 'MAC_SHORTCUTS_PARALLEL', 2) or 1)
+    MAC_SHORTCUTS_TIMEOUT = int(getattr(config, 'MAC_SHORTCUTS_TIMEOUT', 15) or 15)
 except ImportError:
     MAC_SHORTCUTS = None
     OCR_MODE = 'auto'
     OCR_POST_FILTER_PATTERNS = []
+    MAC_SHORTCUTS_OUTPUT_FILE = False
+    MAC_SHORTCUTS_PARALLEL = 2
+    MAC_SHORTCUTS_TIMEOUT = 15
 
 
 _OCR_MODE_ALIASES = {
@@ -59,6 +67,9 @@ class ImageSimilaritySearcher:
         self._db_lock = threading.RLock()
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30.0)
         self.logger = logging.getLogger(__name__)
+        self._fts_enabled = False
+        # 快捷指令缺失时缓存失败状态，避免每张图片重复空转。
+        self._shortcut_unavailable_reason: Optional[str] = None
         self._init_database()
 
         # OCR 引擎采用懒加载，只有真正执行 OCR 时才初始化。
@@ -235,32 +246,126 @@ class ImageSimilaritySearcher:
 
         return result
 
+    @staticmethod
+    def _is_missing_shortcut_error(stderr: str) -> bool:
+        text = (stderr or '').lower()
+        if any(marker in text for marker in (
+            'could not find', 'shortcut not found', 'no shortcut', 'does not exist',
+        )):
+            return True
+        return 'shortcut' in text and 'not found' in text
+
+    def _mark_shortcut_unavailable(self, reason: str) -> None:
+        """记录快捷指令不可用，后续图片直接快速失败。"""
+        if not self._shortcut_unavailable_reason:
+            self._shortcut_unavailable_reason = reason
+            self.logger.error(f"Mac shortcut OCR disabled for this run: {reason}")
+
+    def _run_shortcut(self, abs_path: str, timeout: int, output_path: Optional[str] = None):
+        command = ['shortcuts', 'run', MAC_SHORTCUTS, '-i', abs_path]
+        if output_path:
+            command += ['-o', output_path]
+        self.logger.info(
+            f"Running Mac shortcut '{MAC_SHORTCUTS}' for {abs_path}"
+            + (" (output file mode)" if output_path else " (clipboard mode)")
+        )
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+
+    def _finalize_mac_shortcut_output(self, raw_text: str, abs_path: str, source: str) -> str:
+        text_lines = raw_text.split('\n')
+        processed_lines = self._post_process_ocr_text(text_lines)
+        result_text = ' '.join(processed_lines)
+        cleaned_text = self._clean_text(result_text)
+        self.logger.info(
+            f"Mac shortcuts OCR completed ({source}) for {abs_path}: {len(cleaned_text)} chars"
+        )
+        return cleaned_text
+
     def _extract_text_mac_shortcuts(self, image_path: str, timeout: int = 3) -> str:
         """
-        使用 Mac 快捷指令进行 OCR 识别
-        
-        Args:
-            image_path: 图片路径
-            timeout: 超时时间（秒）
-        
-        Returns:
-            识别结果文本
+        使用 Mac 快捷指令进行 OCR 识别。
+
+        默认可通过 MAC_SHORTCUTS_OUTPUT_FILE 切到 "Stop and Output" 模式，
+        用 `shortcuts run -o <file>` 取结果，避免全局剪贴板依赖并允许并行。
         """
+        if self._shortcut_unavailable_reason:
+            self.logger.debug(f"Skipping Mac shortcut OCR: {self._shortcut_unavailable_reason}")
+            return ""
+
         if not os.path.exists(image_path):
             self.logger.error(f"Image file not found: {image_path}")
             return ""
 
         abs_path = os.path.abspath(image_path)
+        if MAC_SHORTCUTS_OUTPUT_FILE:
+            return self._extract_text_mac_shortcuts_output_file(
+                abs_path, max(timeout, MAC_SHORTCUTS_TIMEOUT)
+            )
+        return self._extract_text_mac_shortcuts_clipboard(abs_path, timeout)
+
+    def _extract_text_mac_shortcuts_output_file(self, abs_path: str, timeout: int) -> str:
+        """通过快捷指令输出文件获取 OCR 结果（需要快捷指令以 Stop and Output 结束）。"""
+        output_path = None
+        try:
+            fd, output_path = tempfile.mkstemp(prefix='ocr_shortcut_', suffix='.txt')
+            os.close(fd)
+
+            result = self._run_shortcut(abs_path, timeout, output_path=output_path)
+            if result.returncode != 0:
+                stderr = (result.stderr or '').strip()
+                if self._is_missing_shortcut_error(stderr):
+                    self._mark_shortcut_unavailable(f"shortcut '{MAC_SHORTCUTS}' not found: {stderr}")
+                else:
+                    self.logger.error(
+                        f"Mac shortcut failed (exit {result.returncode}) for {abs_path}: {stderr}"
+                    )
+                return ""
+
+            try:
+                with open(output_path, 'r', encoding='utf-8', errors='replace') as output_file:
+                    raw_text = output_file.read()
+            except OSError as e:
+                self.logger.error(f"Failed to read shortcut output for {abs_path}: {e}")
+                return ""
+
+            if not raw_text.strip():
+                self.logger.warning(
+                    f"Mac shortcut produced no output for {abs_path}; "
+                    "ensure the shortcut ends with 'Stop and Output'."
+                )
+                return ""
+            return self._finalize_mac_shortcut_output(raw_text, abs_path, "output file")
+
+        except subprocess.TimeoutExpired:
+            self.logger.error(f"Mac shortcut execution timeout ({timeout}s) for {abs_path}")
+            return ""
+        except FileNotFoundError:
+            self._mark_shortcut_unavailable("'shortcuts' command not found; make sure running on macOS.")
+            return ""
+        except Exception as e:
+            self.logger.error(f"Mac shortcuts OCR failed for {abs_path}: {e}")
+            return ""
+        finally:
+            if output_path and os.path.exists(output_path):
+                try:
+                    os.remove(output_path)
+                except OSError:
+                    pass
+
+    def _extract_text_mac_shortcuts_clipboard(self, abs_path: str, timeout: int) -> str:
+        """通过剪贴板轮询获取快捷指令 OCR 结果（兼容旧快捷指令）。"""
         old_clipboard = self._get_clipboard_content()
 
         try:
-            self.logger.info(f"Running Mac shortcut '{MAC_SHORTCUTS}' for {abs_path}")
-            subprocess.run(
-                ['shortcuts', 'run', MAC_SHORTCUTS, '-i', abs_path],
-                capture_output=True,
-                text=True,
-                timeout=timeout
-            )
+            result = self._run_shortcut(abs_path, timeout)
+            if result.returncode != 0:
+                stderr = (result.stderr or '').strip()
+                if self._is_missing_shortcut_error(stderr):
+                    self._mark_shortcut_unavailable(f"shortcut '{MAC_SHORTCUTS}' not found: {stderr}")
+                    return ""
+                self.logger.warning(
+                    f"Mac shortcut exited with {result.returncode} for {abs_path}: {stderr}"
+                )
 
             start_time = time.time()
             poll_interval = 0.3
@@ -269,22 +374,17 @@ class ImageSimilaritySearcher:
             while time.time() - start_time < timeout:
                 current_clipboard = self._get_clipboard_content()
                 if current_clipboard != old_clipboard:
-                    text_lines = current_clipboard.split('\n')
-                    processed_lines = self._post_process_ocr_text(text_lines)
-                    result_text = ' '.join(processed_lines)
-                    cleaned_text = self._clean_text(result_text)
-                    self.logger.info(f"Mac shortcuts OCR completed for {abs_path}: {len(cleaned_text)} chars")
-                    return cleaned_text
+                    return self._finalize_mac_shortcut_output(current_clipboard, abs_path, "clipboard")
                 time.sleep(poll_interval)
-            
+
             self.logger.warning(f"Mac shortcuts OCR timeout for {abs_path}")
             return ""
-            
+
         except subprocess.TimeoutExpired:
             self.logger.error(f"Mac shortcut execution timeout ({timeout}s) for {abs_path}")
             return ""
         except FileNotFoundError:
-            self.logger.error("'shortcuts' command not found. Make sure running on macOS.")
+            self._mark_shortcut_unavailable("'shortcuts' command not found; make sure running on macOS.")
             return ""
         except Exception as e:
             self.logger.error(f"Mac shortcuts OCR failed for {abs_path}: {e}")
@@ -346,28 +446,81 @@ class ImageSimilaritySearcher:
             )
         ''')
 
-        # FTS5 for full-text search on OCR text
-        cursor.execute('CREATE VIRTUAL TABLE IF NOT EXISTS image_text_search USING fts5(file_path, ocr_text, content="image_features", content_rowid="id")')
-        
-        # Triggers to keep FTS table synchronized with image_features table
-        cursor.executescript('''
-            CREATE TRIGGER IF NOT EXISTS image_features_ai AFTER INSERT ON image_features BEGIN
-              INSERT INTO image_text_search(rowid, file_path, ocr_text) 
-              VALUES (new.id, new.file_path, new.ocr_text);
-            END;
-            CREATE TRIGGER IF NOT EXISTS image_features_ad AFTER DELETE ON image_features BEGIN
-              INSERT INTO image_text_search(image_text_search, rowid, file_path, ocr_text) 
-              VALUES('delete', old.id, old.file_path, old.ocr_text);
-            END;
-            CREATE TRIGGER IF NOT EXISTS image_features_au AFTER UPDATE ON image_features BEGIN
-              INSERT INTO image_text_search(image_text_search, rowid, file_path, ocr_text) 
-              VALUES('delete', old.id, old.file_path, old.ocr_text);
-              INSERT INTO image_text_search(rowid, file_path, ocr_text) 
-              VALUES (new.id, new.file_path, new.ocr_text);
-            END;
-        ''')
+        # FTS5 trigram 索引：支持子串 MATCH，避免 LIKE 全表扫描。
+        self._fts_enabled = self._init_fts_index(cursor)
         self.conn.commit()
         self.logger.info("Database initialized successfully.")
+
+    def _init_fts_index(self, cursor) -> bool:
+        """创建或迁移 trigram 分词器的 FTS5 索引；不可用时返回 False。"""
+        trigram_enabled = False
+        try:
+            cursor.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'image_text_search'"
+            )
+            row = cursor.fetchone()
+            current_sql = (row[0] or '').lower() if row else ''
+
+            if row and 'trigram' not in current_sql:
+                # 旧表使用默认分词器，无法做子串匹配，需要重建并回填。
+                cursor.execute('DROP TABLE IF EXISTS image_text_search')
+                row = None
+
+            if row is None:
+                try:
+                    cursor.execute(
+                        'CREATE VIRTUAL TABLE image_text_search USING fts5('
+                        'file_path, ocr_text, content="image_features", '
+                        'content_rowid="id", tokenize="trigram")'
+                    )
+                    cursor.execute("INSERT INTO image_text_search(image_text_search) VALUES('rebuild')")
+                    trigram_enabled = True
+                except sqlite3.Error as e:
+                    # 老版本 SQLite 可能不支持 trigram；退回默认分词器保证触发器可用。
+                    self.logger.warning(
+                        f"FTS5 trigram unavailable ({e}); using default tokenizer and LIKE search."
+                    )
+                    cursor.execute('DROP TABLE IF EXISTS image_text_search')
+                    cursor.execute(
+                        'CREATE VIRTUAL TABLE image_text_search USING fts5('
+                        'file_path, ocr_text, content="image_features", content_rowid="id")'
+                    )
+                    cursor.execute("INSERT INTO image_text_search(image_text_search) VALUES('rebuild')")
+            else:
+                trigram_enabled = True
+
+            cursor.executescript('''
+                CREATE TRIGGER IF NOT EXISTS image_features_ai AFTER INSERT ON image_features BEGIN
+                  INSERT INTO image_text_search(rowid, file_path, ocr_text)
+                  VALUES (new.id, new.file_path, new.ocr_text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS image_features_ad AFTER DELETE ON image_features BEGIN
+                  INSERT INTO image_text_search(image_text_search, rowid, file_path, ocr_text)
+                  VALUES('delete', old.id, old.file_path, old.ocr_text);
+                END;
+                CREATE TRIGGER IF NOT EXISTS image_features_au AFTER UPDATE ON image_features BEGIN
+                  INSERT INTO image_text_search(image_text_search, rowid, file_path, ocr_text)
+                  VALUES('delete', old.id, old.file_path, old.ocr_text);
+                  INSERT INTO image_text_search(rowid, file_path, ocr_text)
+                  VALUES (new.id, new.file_path, new.ocr_text);
+                END;
+            ''')
+            if trigram_enabled:
+                self.logger.info("FTS5 trigram index is available for OCR text search.")
+            return trigram_enabled
+        except sqlite3.Error as e:
+            # 连 FTS5 都不可用时移除触发器，避免后续 INSERT 因缺少 FTS 表而失败。
+            self.logger.warning(f"FTS5 index unavailable ({e}); text search will fall back to LIKE.")
+            try:
+                cursor.executescript('''
+                    DROP TRIGGER IF EXISTS image_features_ai;
+                    DROP TRIGGER IF EXISTS image_features_ad;
+                    DROP TRIGGER IF EXISTS image_features_au;
+                ''')
+                self.conn.commit()
+            except sqlite3.Error:
+                pass
+            return False
 
     # 用户偏好
     def get_user_language(self, user_id: int) -> Optional[str]:
@@ -584,6 +737,13 @@ class ImageSimilaritySearcher:
             self.logger.warning("OCR is disabled; skipping pending OCR batch.")
             return stats
 
+        if self._use_mac_shortcuts() and self._shortcut_unavailable_reason:
+            # 快捷指令缺失时不要逐张标记失败，保持 pending 等下次启动重试。
+            self.logger.warning(
+                f"Skipping pending OCR batch: {self._shortcut_unavailable_reason}"
+            )
+            return stats
+
         try:
             with self._db_lock:
                 cursor = self.conn.cursor()
@@ -604,10 +764,32 @@ class ImageSimilaritySearcher:
             if not self._use_mac_shortcuts():
                 self._ensure_ocr_engine()
 
-            for img_id, file_path in pending_images:
-                image_stats = self._process_ocr_record_once(img_id, file_path)
-                for key in stats:
-                    stats[key] += image_stats[key]
+            parallel_workers = 1
+            if self._use_mac_shortcuts() and MAC_SHORTCUTS_OUTPUT_FILE:
+                # 输出文件模式没有共享剪贴板，可以安全并行调用快捷指令。
+                parallel_workers = max(1, min(MAC_SHORTCUTS_PARALLEL, len(pending_images)))
+
+            if parallel_workers > 1:
+                self.logger.info(f"Running Mac shortcut OCR with {parallel_workers} parallel workers.")
+                with ThreadPoolExecutor(max_workers=parallel_workers, thread_name_prefix='ocr_shortcut') as executor:
+                    future_to_image = {
+                        executor.submit(self._process_ocr_record_once, img_id, file_path): (img_id, file_path)
+                        for img_id, file_path in pending_images
+                    }
+                    for future in as_completed(future_to_image):
+                        img_id, file_path = future_to_image[future]
+                        try:
+                            image_stats = future.result()
+                        except Exception as e:
+                            self.logger.error(f"OCR worker failed for {file_path} (id: {img_id}): {e}")
+                            image_stats = {'processed': 1, 'succeeded': 0, 'failed': 1, 'skipped': 0}
+                        for key in stats:
+                            stats[key] += image_stats.get(key, 0)
+            else:
+                for img_id, file_path in pending_images:
+                    image_stats = self._process_ocr_record_once(img_id, file_path)
+                    for key in stats:
+                        stats[key] += image_stats[key]
 
             return stats
 
@@ -630,6 +812,12 @@ class ImageSimilaritySearcher:
 
         if not self.ocr_enabled:
             self.logger.warning("OCR is disabled; skipping single-image OCR.")
+            return stats
+
+        if self._use_mac_shortcuts() and self._shortcut_unavailable_reason:
+            self.logger.warning(
+                f"Skipping single-image OCR: {self._shortcut_unavailable_reason}"
+            )
             return stats
 
         try:
@@ -1195,57 +1383,101 @@ class ImageSimilaritySearcher:
             return 64
         return sum(c1 != c2 for c1, c2 in zip(hash1, hash2))
 
-    def search_similar_images(self, query_image_path: str, threshold: int = 5, max_results: int = 3) -> List[Dict]:
+    def search_similar_images(self, query_image_path: str, threshold: int = 5, max_results: int = 3,
+                              include_ocr_text: bool = False) -> List[Dict]:
         """
         搜索相似图像，返回包含文件路径和相关信息的字典列表。
         threshold: 感知哈希的最大汉明距离，低于此距离视为相似。
         max_results: 返回的最大结果数量。
+        include_ocr_text: 是否在结果中包含 OCR 文本（默认不取，避免全表读取大字段）。
         """
         query_features = self._extract_features(query_image_path, ocr_needed=False)
         if not query_features:
             self.logger.warning(f"Could not extract features from query image: {query_image_path}")
             return []
 
+        select_columns = 'file_path, telegram_message_id, file_hash, updated_time'
+        if include_ocr_text:
+            select_columns += ', ocr_text'
+
+        def build_result(row, similarity: float) -> Dict:
+            result = {
+                'path': row[0],
+                'telegram_message_id': row[1],
+                'file_hash': row[2],
+                'updated_time': row[3],
+                'similarity': similarity,
+            }
+            if include_ocr_text:
+                result['ocr_text'] = row[4] if len(row) > 4 else ''
+            return result
+
         with self._db_lock:
             cursor = self.conn.cursor()
 
             try:
-                cursor.execute('SELECT file_path, telegram_message_id, file_hash, updated_time, ocr_text FROM image_features WHERE file_hash = ?', (query_features['file_hash'],))
+                cursor.execute(
+                    f'SELECT {select_columns} FROM image_features WHERE file_hash = ?',
+                    (query_features['file_hash'],),
+                )
                 exact_match = cursor.fetchone()
                 if exact_match:
                     self.logger.info(f"Exact match found for {query_image_path}: {exact_match[0]}")
-                    return [{
-                        'path': exact_match[0],
-                        'telegram_message_id': exact_match[1],
-                        'file_hash': exact_match[2],
-                        'updated_time': exact_match[3],
-                        'ocr_text': exact_match[4],
-                        'similarity': 1.0
-                    }]
+                    return [build_result(exact_match, 1.0)]
+
+                results = []
+                query_phash = query_features['phash']
 
                 # The default threshold is intentionally loose enough for near-duplicates,
                 # while exact dedupe callers can force hash equality with threshold=0.
-                cursor.execute('SELECT file_path, phash, telegram_message_id, file_hash, updated_time, ocr_text FROM image_features WHERE phash IS NOT NULL')
-                results = []
-                for file_path, phash, msg_id, file_hash, updated_time, ocr_text in cursor.fetchall():
-                    if not phash:
-                        continue
-                    distance = self._hamming_distance(query_features['phash'], phash)
-                    if distance <= threshold:
-                        similarity = 1.0 - (distance / 64.0)
-                        results.append({
-                            'path': file_path,
-                            'telegram_message_id': msg_id,
-                            'file_hash': file_hash,
-                            'updated_time': updated_time,
-                            'ocr_text': ocr_text,
-                            'similarity': similarity
-                        })
-                
+                if threshold <= 0:
+                    # 相同 pHash 可以走 idx_phash，无需扫描全表。
+                    cursor.execute(
+                        f'SELECT {select_columns} FROM image_features WHERE phash = ?',
+                        (query_phash,),
+                    )
+                    for row in cursor.fetchall():
+                        results.append(build_result(row, 1.0))
+                else:
+                    # 只读取比较所需列，并分批处理以限制内存占用。
+                    cursor.execute(
+                        'SELECT file_path, phash, telegram_message_id, file_hash, updated_time '
+                        'FROM image_features WHERE phash IS NOT NULL'
+                    )
+                    while True:
+                        batch = cursor.fetchmany(1000)
+                        if not batch:
+                            break
+                        for file_path, phash, msg_id, file_hash, updated_time in batch:
+                            if not phash:
+                                continue
+                            distance = self._hamming_distance(query_phash, phash)
+                            if distance <= threshold:
+                                results.append({
+                                    'path': file_path,
+                                    'telegram_message_id': msg_id,
+                                    'file_hash': file_hash,
+                                    'updated_time': updated_time,
+                                    'similarity': 1.0 - (distance / 64.0),
+                                })
+
                 results.sort(key=lambda x: x['similarity'], reverse=True)
+                top_results = results[:max_results]
+
+                if include_ocr_text and top_results:
+                    # 仅在调用方需要时回查命中项的 OCR 文本。
+                    placeholders = ','.join(['?'] * len(top_results))
+                    cursor.execute(
+                        f'SELECT file_path, ocr_text FROM image_features WHERE file_path IN ({placeholders})',
+                        [result['path'] for result in top_results],
+                    )
+                    texts = {row[0]: row[1] for row in cursor.fetchall()}
+                    for result in top_results:
+                        result.setdefault('ocr_text', texts.get(result['path']) or '')
+
                 self.logger.info(f"Found {len(results)} similar images for {query_image_path} (threshold={threshold}).")
-                return results[:max_results]
-            
+                return top_results
+
             except Exception as e:
                 self.logger.error(f"Error during similarity search: {e}")
                 return []
@@ -1279,74 +1511,118 @@ class ImageSimilaritySearcher:
             self.logger.error(f"Error during text search: {e}")
             return []
     
+    def _fts_match_query(self, variants: List[str]) -> Optional[str]:
+        """把简繁变体转成 FTS5 短语查询；任一变体过短时返回 None 以回退 LIKE。"""
+        normalized = []
+        for variant in variants:
+            if not isinstance(variant, str):
+                continue
+            variant = variant.strip()
+            if not variant:
+                continue
+            # trigram 分词器无法索引少于 3 个字符的子串。
+            if len(variant) < 3:
+                return None
+            if variant not in normalized:
+                normalized.append(variant)
+
+        if not normalized:
+            return None
+        return ' OR '.join('"' + variant.replace('"', '""') + '"' for variant in normalized)
+
+    def _search_paths_with_fts(self, variants: List[str], limit: int) -> Optional[List[tuple]]:
+        """使用 FTS5 trigram 索引查询；索引不可用或查询失败时返回 None。"""
+        if not self._fts_enabled:
+            return None
+        match_query = self._fts_match_query(variants)
+        if not match_query:
+            return None
+
+        try:
+            with self._db_lock:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                    SELECT f.file_path, f.telegram_message_id, f.updated_time
+                    FROM image_text_search
+                    JOIN image_features f ON f.id = image_text_search.rowid
+                    WHERE image_text_search MATCH ? AND f.ocr_status = 'completed'
+                    ORDER BY f.updated_time DESC LIMIT ?
+                ''', (match_query, limit))
+                return cursor.fetchall()
+        except sqlite3.Error as e:
+            self.logger.warning(f"FTS text search failed ({e}); falling back to LIKE.")
+            return None
+
+    def _search_paths_with_like(self, variants: List[str], limit: int) -> List[tuple]:
+        with self._db_lock:
+            cursor = self.conn.cursor()
+            where_clauses = ["ocr_text LIKE ?" for _ in variants]
+            where_sql = ' OR '.join(where_clauses)
+            query_params = [f"%{variant}%" for variant in variants] + [limit]
+
+            cursor.execute(f'''
+                SELECT file_path, telegram_message_id, updated_time FROM image_features
+                WHERE ocr_status = 'completed' AND ({where_sql})
+                ORDER BY updated_time DESC LIMIT ?
+            ''', query_params)
+            return cursor.fetchall()
+
+    def _search_paths(self, variants: List[str], limit: int) -> List[tuple]:
+        """优先使用 FTS5，不可用时回退到 LIKE。"""
+        rows = self._search_paths_with_fts(variants, limit)
+        if rows is not None:
+            return rows
+        return self._search_paths_with_like(variants, limit)
+
     def _exact_match_search(self, keywords: str, max_results: int) -> List[Dict]:
         """
         精确匹配搜索：直接使用关键词进行LIKE匹配，不分词。
-        支持简繁体互查。
+        支持简繁体互查；FTS5 可用时优先走 trigram 索引。
         """
         with self._db_lock:
-            cursor = self.conn.cursor()
             try:
                 variants = self._get_keyword_variants(keywords)
+                rows = self._search_paths(variants, max_results)
 
-                where_clauses = ["ocr_text LIKE ?" for _ in variants]
-                where_sql = ' OR '.join(where_clauses)
-                query_params = [f"%{variant}%" for variant in variants] + [max_results]
-                
-                cursor.execute(f'''
-                    SELECT file_path, telegram_message_id, updated_time FROM image_features 
-                    WHERE ocr_status = 'completed' AND ({where_sql})
-                    ORDER BY updated_time DESC LIMIT ?
-                ''', query_params)
-                
                 results = [{
-                    'path': row[0], 
+                    'path': row[0],
                     'telegram_message_id': row[1],
                     'updated_time': row[2],
                     'search_method': 'EXACT'
-                } for row in cursor.fetchall()]
-                
+                } for row in rows]
+
                 self.logger.info(f"Exact match search for '{keywords}' found {len(results)} results")
                 return results
-                
+
             except Exception as e:
                 self.logger.error(f"Exact match search failed: {e}")
                 return []
-    
+
     def _comprehensive_search(self, keywords: str, max_results: int) -> List[Dict]:
         """
         全面搜索：使用关键词本身 + 分词后的词汇进行搜索。
         结果去重，按更新时间排序。
         """
         with self._db_lock:
-            cursor = self.conn.cursor()
             try:
                 results_map = {}  # 使用字典去重，key为file_path
-                
+
                 # 1. 首先搜索完整关键词
                 exact_results = self._exact_match_search(keywords, max_results * 2)
                 for result in exact_results:
                     results_map[result['path']] = result
-                
+
                 # 2. 对关键词进行分词
                 query_tokens = self._tokenize_text(keywords)
-                
+
                 if query_tokens:
                     # 获取所有分词的简繁体变体
                     all_variants = self._get_all_variants(query_tokens)
-                    
-                    # 构建LIKE查询（使用OR逻辑，任一分词匹配即可）
-                    where_clauses = ["ocr_text LIKE ?" for _ in all_variants]
-                    where_sql = ' OR '.join(where_clauses)
-                    query_params = [f"%{variant}%" for variant in all_variants] + [max_results * 2]
-                    
-                    cursor.execute(f'''
-                        SELECT file_path, telegram_message_id, updated_time FROM image_features 
-                        WHERE ocr_status = 'completed' AND ({where_sql})
-                        ORDER BY updated_time DESC LIMIT ?
-                    ''', query_params)
-                    
-                    for row in cursor.fetchall():
+
+                    # 3. 任一分词匹配即可（FTS5 优先，短词回退 LIKE）
+                    rows = self._search_paths(all_variants, max_results * 2)
+
+                    for row in rows:
                         if row[0] not in results_map:
                             results_map[row[0]] = {
                                 'path': row[0],
@@ -1354,14 +1630,14 @@ class ImageSimilaritySearcher:
                                 'updated_time': row[2],
                                 'search_method': 'COMPREHENSIVE'
                             }
-                
-                # 3. 返回结果，按更新时间排序
+
+                # 4. 返回结果，按更新时间排序
                 final_results = list(results_map.values())
                 final_results.sort(key=lambda x: x.get('updated_time', 0), reverse=True)
-                
+
                 self.logger.info(f"Comprehensive search for '{keywords}' found {len(final_results)} unique results")
                 return final_results[:max_results]
-                
+
             except Exception as e:
                 self.logger.error(f"Comprehensive search failed: {e}")
                 return []

@@ -21,6 +21,7 @@ services:
       - OCR_SCHEDULED_TIME=${OCR_SCHEDULED_TIME:-04:00}
       - OCR_MAX_RETRIES=${OCR_MAX_RETRIES:-3}
       - OCR_BATCH_SIZE=${OCR_BATCH_SIZE:-5}
+      - TELEGRAM_PROXY_URL=${TELEGRAM_PROXY_URL:-}
 
     # 卷挂载（数据持久化）
     volumes:

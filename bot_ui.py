@@ -21,6 +21,25 @@ def clamp_caption(text: str, limit: int = CAPTION_MAX_LENGTH) -> str:
     return text[: limit - 1] + "…"
 
 
+def _read_file_bytes(path: str) -> bytes:
+    with open(path, "rb") as photo_file:
+        return photo_file.read()
+
+
+def _build_media_group(results: List[Dict], logger) -> List[InputMediaPhoto]:
+    """同步读取结果图片并构造媒体组，供 asyncio.to_thread 调用。"""
+    media_group = []
+    for result in results:
+        if not os.path.exists(result["path"]):
+            logger.warning(f"Search result file not found: {result['path']}")
+            continue
+        try:
+            media_group.append(InputMediaPhoto(media=_read_file_bytes(result["path"])))
+        except Exception as e:
+            logger.error(f"Failed to prepare search result image: {e}")
+    return media_group
+
+
 def create_progress_bar(current: int, total: int, bar_length: int = 20) -> str:
     """创建 OCR 进度展示使用的 ASCII 进度条。"""
     if total == 0:
@@ -123,8 +142,7 @@ async def send_merged_page_photo(
     photo_bytes = None
     if len(page_paths) == 1:
         try:
-            with open(page_paths[0], "rb") as photo_file:
-                photo_bytes = photo_file.read()
+            photo_bytes = await asyncio.to_thread(_read_file_bytes, page_paths[0])
         except OSError as e:
             deps.logger.error(f"Failed to read search result image {page_paths[0]}: {e}")
     else:
@@ -216,16 +234,7 @@ async def render_find_page(
             merged_sent = True
 
     if not merged_sent:
-        media_group = []
-        for result in page_results:
-            if not os.path.exists(result["path"]):
-                deps.logger.warning(f"Search result file not found: {result['path']}")
-                continue
-            try:
-                with open(result["path"], "rb") as photo_file:
-                    media_group.append(InputMediaPhoto(media=photo_file.read()))
-            except Exception as e:
-                deps.logger.error(f"Failed to prepare search result image: {e}")
+        media_group = await asyncio.to_thread(_build_media_group, page_results, deps.logger)
 
         if media_group:
             try:
@@ -276,7 +285,7 @@ def create_handle_find_page_callback(deps: BotDeps):
                 return
 
             requested_count = state.get("requested_count", RANDOM_DEFAULT_COUNT)
-            results = deps.searcher.get_random_images(requested_count)
+            results = await asyncio.to_thread(deps.searcher.get_random_images, requested_count)
             if not results:
                 await query.answer(t(language, "find.no_random_images"), show_alert=False)
                 return

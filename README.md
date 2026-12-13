@@ -35,6 +35,8 @@ OCR_MODE=auto   # auto | paddle | mac_shortcuts | none
 
 `OCR_MODE=auto` uses Mac shortcuts on macOS when configured, otherwise PaddleOCR if installed, otherwise disables OCR. With OCR disabled the bot still indexes, searches by image, sends random images, archives, and searches manually tagged text.
 
+For faster Mac shortcut OCR, make the shortcut end with **Stop and Output**, set `MAC_SHORTCUTS_OUTPUT_FILE=true`, and optionally raise `MAC_SHORTCUTS_PARALLEL` (default 2). Set `TELEGRAM_PROXY_URL` to pass an explicit proxy to Telegram requests; otherwise `HTTP(S)_PROXY` / `ALL_PROXY` is used.
+
 ### 3. Run
 
 ```bash

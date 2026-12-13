@@ -60,100 +60,125 @@ async def _update_status_message(deps: BotDeps, status_message: Any, update: Upd
     )
 
 
+def _archive_images_if_needed(deps: BotDeps, download_folder: str, max_count: int, searcher_instance: Any) -> Optional[dict]:
+    """同步执行归档检查与文件移动，供 asyncio.to_thread 调用。"""
+    if not os.path.exists(download_folder):
+        deps.logger.warning(f"Download folder does not exist: {download_folder}")
+        return None
+
+    deps.logger.info(f"Checking image count in {download_folder}...")
+    image_files = get_image_files_in_folder(deps, download_folder)
+
+    if len(image_files) < max_count:
+        deps.logger.info(f"Image count ({len(image_files)}) is below {max_count}. No archive needed.")
+        return None
+
+    deps.logger.info(f"Image count ({len(image_files)}) reached or exceeded {max_count}. Initiating archive process.")
+
+    file_modification_times = []
+    valid_image_files = []
+    for fpath in image_files:
+        try:
+            mtime = os.path.getmtime(fpath)
+            file_modification_times.append(mtime)
+            valid_image_files.append(fpath)
+        except OSError as e:
+            deps.logger.warning(f"Cannot access file {fpath}: {e}. Skipping.")
+            continue
+        except Exception as e:
+            deps.logger.error(f"Unexpected error getting modification time for {fpath}: {e}. Skipping.")
+            continue
+
+    if not valid_image_files or not file_modification_times:
+        deps.logger.warning("No valid image files found to archive.")
+        return None
+
+    min_time = datetime.fromtimestamp(min(file_modification_times))
+    max_time = datetime.fromtimestamp(max(file_modification_times))
+    folder_name = f"{min_time.strftime('%Y.%m.%d')}_{max_time.strftime('%Y.%m.%d')}"
+    archive_path = os.path.join(download_folder, folder_name)
+
+    try:
+        os.makedirs(archive_path, exist_ok=True)
+        deps.logger.info(f"Created archive folder: {archive_path}")
+    except OSError as e:
+        deps.logger.error(f"Failed to create archive folder {archive_path}: {e}")
+        return None
+
+    old_new_paths_for_db = []
+    successful_moves_count = 0
+    failed_moves = []
+
+    for old_path in valid_image_files:
+        try:
+            file_name = os.path.basename(old_path)
+            new_path = os.path.join(archive_path, file_name)
+
+            if os.path.exists(new_path):
+                name, ext = os.path.splitext(file_name)
+                counter = 1
+                while os.path.exists(new_path):
+                    new_path = os.path.join(archive_path, f"{name}_{counter}{ext}")
+                    counter += 1
+                deps.logger.info(f"File name conflict, renamed to: {os.path.basename(new_path)}")
+
+            shutil.move(old_path, new_path)
+            old_new_paths_for_db.append((old_path, new_path))
+            successful_moves_count += 1
+            deps.logger.debug(f"Moved {old_path} to {new_path}")
+        except OSError as e:
+            deps.logger.error(f"Failed to move file {old_path} during archiving: {e}")
+            failed_moves.append(old_path)
+        except Exception as e:
+            deps.logger.error(f"Unexpected error moving file {old_path}: {e}")
+            failed_moves.append(old_path)
+
+    if old_new_paths_for_db:
+        try:
+            deps.logger.info(f"Updating database paths for {len(old_new_paths_for_db)} archived images.")
+            searcher_instance.update_archived_file_paths(old_new_paths_for_db)
+            deps.logger.info("Database paths updated successfully.")
+        except Exception as e:
+            deps.logger.error(f"Failed to update database paths: {e}")
+    else:
+        deps.logger.warning("No files were successfully moved, database not updated.")
+
+    return {
+        'folder_name': folder_name,
+        'successful_moves_count': successful_moves_count,
+        'failed_count': len(failed_moves),
+    }
+
+
 async def check_and_archive_images(deps: BotDeps, download_folder: str, max_count: int, searcher_instance: Any, context: ContextTypes.DEFAULT_TYPE):
     """
     检查下载目录中的图片数量，并在达到阈值时执行归档。
     归档完成后会同步更新数据库中的文件路径。
     """
-    if not os.path.exists(download_folder):
-        deps.logger.warning(f"Download folder does not exist: {download_folder}")
+    archive_result = await asyncio.to_thread(
+        _archive_images_if_needed,
+        deps,
+        download_folder,
+        max_count,
+        searcher_instance,
+    )
+    if not archive_result:
         return
 
-    deps.logger.info(f"Checking image count in {download_folder}...")
-    image_files = get_image_files_in_folder(deps, download_folder)
+    language = get_user_language(deps, context, ALLOWED_USER_ID)
+    message = t(
+        language,
+        "find.archive_done",
+        folder_name=archive_result['folder_name'],
+        successful_moves_count=archive_result['successful_moves_count'],
+    )
+    if archive_result['failed_count']:
+        message += t(language, "find.archive_failed_count", failed_count=archive_result['failed_count'])
 
-    if len(image_files) >= max_count:
-        deps.logger.info(f"Image count ({len(image_files)}) reached or exceeded {max_count}. Initiating archive process.")
-
-        file_modification_times = []
-        valid_image_files = []
-        for fpath in image_files:
-            try:
-                mtime = os.path.getmtime(fpath)
-                file_modification_times.append(mtime)
-                valid_image_files.append(fpath)
-            except OSError as e:
-                deps.logger.warning(f"Cannot access file {fpath}: {e}. Skipping.")
-                continue
-            except Exception as e:
-                deps.logger.error(f"Unexpected error getting modification time for {fpath}: {e}. Skipping.")
-                continue
-
-        if not valid_image_files or not file_modification_times:
-            deps.logger.warning("No valid image files found to archive.")
-            return
-
-        min_time = datetime.fromtimestamp(min(file_modification_times))
-        max_time = datetime.fromtimestamp(max(file_modification_times))
-        folder_name = f"{min_time.strftime('%Y.%m.%d')}_{max_time.strftime('%Y.%m.%d')}"
-        archive_path = os.path.join(download_folder, folder_name)
-
-        try:
-            os.makedirs(archive_path, exist_ok=True)
-            deps.logger.info(f"Created archive folder: {archive_path}")
-        except OSError as e:
-            deps.logger.error(f"Failed to create archive folder {archive_path}: {e}")
-            return
-
-        old_new_paths_for_db = []
-        successful_moves_count = 0
-        failed_moves = []
-
-        for old_path in valid_image_files:
-            try:
-                file_name = os.path.basename(old_path)
-                new_path = os.path.join(archive_path, file_name)
-
-                if os.path.exists(new_path):
-                    name, ext = os.path.splitext(file_name)
-                    counter = 1
-                    while os.path.exists(new_path):
-                        new_path = os.path.join(archive_path, f"{name}_{counter}{ext}")
-                        counter += 1
-                    deps.logger.info(f"File name conflict, renamed to: {os.path.basename(new_path)}")
-
-                shutil.move(old_path, new_path)
-                old_new_paths_for_db.append((old_path, new_path))
-                successful_moves_count += 1
-                deps.logger.debug(f"Moved {old_path} to {new_path}")
-            except OSError as e:
-                deps.logger.error(f"Failed to move file {old_path} during archiving: {e}")
-                failed_moves.append(old_path)
-            except Exception as e:
-                deps.logger.error(f"Unexpected error moving file {old_path}: {e}")
-                failed_moves.append(old_path)
-
-        if old_new_paths_for_db:
-            try:
-                deps.logger.info(f"Updating database paths for {len(old_new_paths_for_db)} archived images.")
-                searcher_instance.update_archived_file_paths(old_new_paths_for_db)
-                deps.logger.info("Database paths updated successfully.")
-            except Exception as e:
-                deps.logger.error(f"Failed to update database paths: {e}")
-        else:
-            deps.logger.warning("No files were successfully moved, database not updated.")
-
-        language = get_user_language(deps, context, ALLOWED_USER_ID)
-        message = t(language, "find.archive_done", folder_name=folder_name, successful_moves_count=successful_moves_count)
-        if failed_moves:
-            message += t(language, "find.archive_failed_count", failed_count=len(failed_moves))
-
-        try:
-            await context.bot.send_message(chat_id=ALLOWED_USER_ID, text=message, parse_mode='Markdown')
-        except Exception as e:
-            deps.logger.error(f"Failed to send archive notification: {e}")
-    else:
-        deps.logger.info(f"Image count ({len(image_files)}) is below {max_count}. No archive needed.")
+    try:
+        await context.bot.send_message(chat_id=ALLOWED_USER_ID, text=message, parse_mode='Markdown')
+    except Exception as e:
+        deps.logger.error(f"Failed to send archive notification: {e}")
 
 
 async def handle_photo_with_retry(deps: BotDeps, update: Update, context: ContextTypes.DEFAULT_TYPE, max_retries: int = OCR_MAX_RETRIES, status_message: Optional[Any] = None) -> bool:
@@ -198,7 +223,12 @@ async def handle_photo_with_retry(deps: BotDeps, update: Update, context: Contex
                 await search_by_image(deps, update, context, temp_save_path)
                 return True
 
-            exact_match_results = deps.searcher.search_similar_images(temp_save_path, threshold=0, max_results=1)
+            exact_match_results = await asyncio.to_thread(
+                deps.searcher.search_similar_images,
+                temp_save_path,
+                threshold=0,
+                max_results=1,
+            )
             if exact_match_results and exact_match_results[0].get('similarity') == 1.0:
                 exact_match_data = exact_match_results[0]
                 existing_telegram_message_id_in_db = exact_match_data.get('telegram_message_id')
@@ -239,13 +269,20 @@ async def handle_photo_with_retry(deps: BotDeps, update: Update, context: Contex
                 os.rename(temp_save_path, permanent_path)
                 temp_save_path = None
 
-                index_success = deps.searcher.add_image_to_index(permanent_path, telegram_msg_id_for_db)
+                index_success = await asyncio.to_thread(
+                    deps.searcher.add_image_to_index,
+                    permanent_path,
+                    telegram_msg_id_for_db,
+                )
                 if not index_success:
                     raise Exception("图片索引建立失败")
 
                 deps.logger.info(f"Indexed new image at {permanent_path}")
                 if deps.searcher.ocr_enabled:
-                    pending_count = deps.searcher.get_pending_ocr_count(OCR_MAX_RETRIES)
+                    pending_count = await asyncio.to_thread(
+                        deps.searcher.get_pending_ocr_count,
+                        OCR_MAX_RETRIES,
+                    )
                     await _update_status_message(
                         deps, status_message, update, language,
                         "photo.index_success",
@@ -317,7 +354,11 @@ async def search_by_image(deps: BotDeps, update: Update, context: ContextTypes.D
     """根据给定图片路径执行相似图搜索，并按结果形态回复。"""
     language = get_effective_language(deps, update, context)
     try:
-        results = deps.searcher.search_similar_images(query_image_path)
+        results = await asyncio.to_thread(
+            deps.searcher.search_similar_images,
+            query_image_path,
+            include_ocr_text=True,
+        )
 
         if not results:
             await update.message.reply_text(t(language, "search.no_match"), reply_to_message_id=update.message.message_id)

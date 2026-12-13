@@ -1,3 +1,4 @@
+import asyncio
 import os
 from typing import Dict, Optional
 from uuid import uuid4
@@ -108,7 +109,12 @@ async def find_command(deps: BotDeps, update: Update, context: ContextTypes.DEFA
                 )
                 return
 
-            results = deps.searcher.search_by_text(keywords, max_results=max_results, search_mode=search_mode)
+            results = await asyncio.to_thread(
+                deps.searcher.search_by_text,
+                keywords,
+                max_results=max_results,
+                search_mode=search_mode,
+            )
             deps.logger.info(f"Text search for '{keywords}' using mode '{search_mode}' returned {len(results)} results")
             if not results:
                 await update.message.reply_text(
@@ -231,7 +237,7 @@ async def random_command(deps: BotDeps, update: Update, context: ContextTypes.DE
         await update.message.reply_text(t(language, "random.invalid_positive"), reply_to_message_id=update.message.message_id)
         return
 
-    results = deps.searcher.get_random_images(requested_count)
+    results = await asyncio.to_thread(deps.searcher.get_random_images, requested_count)
     if not results:
         await update.message.reply_text(t(language, "random.no_images"), reply_to_message_id=update.message.message_id)
         return
