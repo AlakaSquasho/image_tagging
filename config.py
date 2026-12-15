@@ -58,6 +58,12 @@ MAC_SHORTCUTS_TIMEOUT = _env_int("MAC_SHORTCUTS_TIMEOUT", 15)  # 输出文件模
 # Telegram 代理（留空时沿用 HTTP(S)_PROXY / ALL_PROXY 环境变量）
 TELEGRAM_PROXY_URL = _env_str("TELEGRAM_PROXY_URL", "")
 
+# 轮询看门狗：长时间收不到成功的长轮询响应时主动退出，由 launchd 等外部托管拉起
+WATCHDOG_ENABLED = _env_bool("WATCHDOG_ENABLED", True)
+WATCHDOG_CHECK_INTERVAL = _env_int("WATCHDOG_CHECK_INTERVAL", 30)  # 检查间隔（秒）
+WATCHDOG_STALE_SECONDS = _env_int("WATCHDOG_STALE_SECONDS", 600)  # 超过多久没有成功轮询就退出
+WATCHDOG_STARTUP_GRACE_SECONDS = _env_int("WATCHDOG_STARTUP_GRACE_SECONDS", 900)  # 启动期免检宽限
+
 # OCR 后处理配置
 OCR_POST_FILTER_PATTERNS = [
     r'^\s*$',                 # 空行或只有空白字符的行

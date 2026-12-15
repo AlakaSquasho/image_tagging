@@ -43,6 +43,32 @@ For faster Mac shortcut OCR, make the shortcut end with **Stop and Output**, set
 python telegram_bot.py
 ```
 
+## Polling Watchdog and launchd (macOS)
+
+The bot has an in-process watchdog that exits the process if long polling stops making progress (no successful `getUpdates`), so an external supervisor can restart it. It is enabled by default and can be tuned in `.env`:
+
+```bash
+WATCHDOG_ENABLED=true
+WATCHDOG_CHECK_INTERVAL=30          # seconds between checks
+WATCHDOG_STALE_SECONDS=600          # exit after this long without a successful poll
+WATCHDOG_STARTUP_GRACE_SECONDS=900  # grace period before the first successful poll
+```
+
+To keep the bot running under macOS `launchd`, create `logs/`, copy the template `deploy/com.example.image-tagging-bot.plist`, replace `{{PYTHON_PATH}}` and `{{REPO_PATH}}`, and install it:
+
+```bash
+mkdir -p <repo>/logs
+cp deploy/com.example.image-tagging-bot.plist ~/Library/LaunchAgents/com.example.image-tagging-bot.plist
+# edit the placeholders in the copied plist first
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.image-tagging-bot.plist
+```
+
+launchd starts with a minimal environment, so keep `BOT_TOKEN`, `ALLOWED_USER_ID`, and any proxy settings in the repository's `.env` (or add them to `EnvironmentVariables` in the plist). Stop and unload with:
+
+```bash
+launchctl bootout gui/$(id -u)/com.example.image-tagging-bot
+```
+
 ## Docker
 
 Make sure `.env` is configured first, then build and run:

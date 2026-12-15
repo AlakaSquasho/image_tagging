@@ -41,6 +41,32 @@ OCR_MODE=auto   # auto | paddle | mac_shortcuts | none
 python telegram_bot.py
 ```
 
+## 轮询看门狗与 launchd 托管（macOS）
+
+Bot 内置看门狗：如果长时间没有成功的 `getUpdates` 轮询，会主动退出进程，交由外部托管自动拉起。默认开启，可在 `.env` 中调整：
+
+```bash
+WATCHDOG_ENABLED=true
+WATCHDOG_CHECK_INTERVAL=30          # 检查间隔（秒）
+WATCHDOG_STALE_SECONDS=600          # 超过多久没有成功轮询就退出
+WATCHDOG_STARTUP_GRACE_SECONDS=900  # 首次成功轮询前的启动宽限
+```
+
+如需使用 macOS `launchd` 托管，创建 `logs/`，复制模板 `deploy/com.example.image-tagging-bot.plist`，替换 `{{PYTHON_PATH}}` 和 `{{REPO_PATH}}` 后安装：
+
+```bash
+mkdir -p <repo>/logs
+cp deploy/com.example.image-tagging-bot.plist ~/Library/LaunchAgents/com.example.image-tagging-bot.plist
+# 先编辑复制后的 plist 占位符
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.image-tagging-bot.plist
+```
+
+launchd 启动环境极简，请把 `BOT_TOKEN`、`ALLOWED_USER_ID` 和代理配置保存在仓库的 `.env` 中（或写入 plist 的 `EnvironmentVariables`）。停止并卸载：
+
+```bash
+launchctl bootout gui/$(id -u)/com.example.image-tagging-bot
+```
+
 ## Docker
 
 先配置好 `.env`，再构建和启动：

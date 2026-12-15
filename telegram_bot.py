@@ -1,7 +1,9 @@
+import asyncio
 import logging
 import os
 import signal
 import sys
+import threading
 import time as _time
 from datetime import time
 from typing import Optional
@@ -16,7 +18,18 @@ from bot_media import handle_photo
 from bot_ocr import ocr_command, scheduled_ocr_task
 from bot_search import find_command, random_command
 from bot_ui import create_handle_find_page_callback
-from config import BOT_TOKEN, DB_PATH, IMAGE_DOWNLOAD_PATH, LOG_FILE_PATH, OCR_SCHEDULED_TIME, TELEGRAM_PROXY_URL
+from config import (
+    BOT_TOKEN,
+    DB_PATH,
+    IMAGE_DOWNLOAD_PATH,
+    LOG_FILE_PATH,
+    OCR_SCHEDULED_TIME,
+    TELEGRAM_PROXY_URL,
+    WATCHDOG_CHECK_INTERVAL,
+    WATCHDOG_ENABLED,
+    WATCHDOG_STALE_SECONDS,
+    WATCHDOG_STARTUP_GRACE_SECONDS,
+)
 from image_searcher import ImageSimilaritySearcher
 
 
@@ -83,6 +96,49 @@ logging.getLogger('telegram.ext._updater').addFilter(_transient_network_filter)
 # Handler-level filter also covers PTB sub-loggers that bypass the updater logger.
 for _log_handler in logging.getLogger().handlers:
     _log_handler.addFilter(_transient_network_filter)
+
+
+# 心跳：只记录成功返回的 get_updates，用来判断长轮询是否事实上已死。
+_PROCESS_START = _time.monotonic()
+_poll_heartbeat_lock = threading.Lock()
+_last_poll_success = 0.0
+_poll_seen = False
+
+
+def _record_poll_success() -> None:
+    global _last_poll_success, _poll_seen
+    with _poll_heartbeat_lock:
+        _last_poll_success = _time.monotonic()
+        _poll_seen = True
+
+
+class _HeartbeatHTTPXRequest(HTTPXRequest):
+    """get_updates 专用的请求类，在每次请求成功后刷新心跳。"""
+
+    async def do_request(self, *args, **kwargs):
+        result = await super().do_request(*args, **kwargs)
+        _record_poll_success()
+        return result
+
+
+def _watchdog_loop() -> None:
+    while True:
+        _time.sleep(WATCHDOG_CHECK_INTERVAL)
+        now = _time.monotonic()
+        with _poll_heartbeat_lock:
+            seen = _poll_seen
+            last_success = _last_poll_success
+        if seen:
+            if now - last_success > WATCHDOG_STALE_SECONDS:
+                os._exit(1)
+        elif now - _PROCESS_START > WATCHDOG_STARTUP_GRACE_SECONDS:
+            os._exit(1)
+
+
+def start_watchdog() -> None:
+    if not WATCHDOG_ENABLED:
+        return
+    threading.Thread(target=_watchdog_loop, name="poll-watchdog", daemon=True).start()
 
 
 searcher = ImageSimilaritySearcher(db_path=DB_PATH)
@@ -161,7 +217,7 @@ def create_application():
         ApplicationBuilder()
         .token(BOT_TOKEN)
         .request(HTTPXRequest(**request_kwargs))
-        .get_updates_request(HTTPXRequest(**get_updates_kwargs))
+        .get_updates_request(_HeartbeatHTTPXRequest(**get_updates_kwargs))
         .build()
     )
 
@@ -205,6 +261,8 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, signal_handler)
     signal.signal(signal.SIGINT, signal_handler)
 
+    start_watchdog()
+
     logger.info("Starting bot...")
     logger.info("🤖 机器人启动中...")
 
@@ -215,12 +273,21 @@ if __name__ == '__main__':
 
     while True:
         try:
+            # run_polling(close_loop=True) 会关闭事件循环；Python 3.9 的 get_event_loop()
+            # 仍返回已关闭的 loop，因此每轮重试前必须换新 loop。
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+
             if application is None or retry_count > 0:
                 logger.info(f"创建新的Application实例 (重试次数: {retry_count})...")
                 application = create_application()
 
             logger.info("开始polling...")
-            application.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
+            application.run_polling(
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False,
+                bootstrap_retries=-1,
+            )
             break
         except KeyboardInterrupt:
             logger.info("收到键盘中断信号，正在优雅关闭...")
